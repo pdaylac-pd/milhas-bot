@@ -3,17 +3,15 @@ from bs4 import BeautifulSoup
 import json
 import os
 import time
-import schedule
 from datetime import datetime
 import re
 
 # ============================================================
-# CONFIGURAÇÃO — preencha com seus dados
+# CONFIGURAÇÃO
 # ============================================================
-TELEGRAM_TOKEN = "8595604968:AAHZVbmcKCGa2OvYvdCThrZJduzMDFPRBV8"
-TELEGRAM_CHAT_ID = "5739429758"
-BONUS_MINIMO = 80  # % mínimo de bônus para alertar (ex: 80%)
-INTERVALO_HORAS = 6  # verificar a cada X horas
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "8595604968:AAHZVbmcKCGa2OvYvdCThrZJduzMDFPRBV8")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "5739429758")
+BONUS_MINIMO = 20  # % mínimo de bônus para alertar
 # ============================================================
 
 HEADERS = {
@@ -21,6 +19,25 @@ HEADERS = {
 }
 
 ESTADO_FILE = "promocoes_vistas.json"
+
+# Palavras-chave gerais de transferência e bônus
+PALAVRAS_TRANSFERENCIA = [
+    "transferência", "transferencia", "transfer",
+    "bônus", "bonus", "bonificação", "bonificacao",
+    "promoção", "promocao", "oferta", "especial"
+]
+
+# Programas de origem monitorados
+PROGRAMAS_ORIGEM = [
+    "itaú", "itau", "iupp",
+    "livelo",
+    "c6", "c6 bank", "c6bank",
+    "bradesco", "next",
+    "santander", "esfera"
+]
+
+# Destino alvo
+PROGRAMA_DESTINO = ["smiles", "gol smiles"]
 
 def carregar_estado():
     if os.path.exists(ESTADO_FILE):
@@ -37,7 +54,8 @@ def enviar_telegram(mensagem):
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": mensagem,
-        "parse_mode": "HTML"
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
     }
     try:
         r = requests.post(url, json=payload, timeout=10)
@@ -47,155 +65,207 @@ def enviar_telegram(mensagem):
         return False
 
 def extrair_percentual(texto):
-    """Extrai percentual de bônus de um texto"""
     padrao = re.findall(r'(\d+)\s*%', texto)
-    if padrao:
-        return max([int(p) for p in padrao])
-    return 0
+    return max([int(p) for p in padrao]) if padrao else 0
+
+def eh_relevante(titulo):
+    """Verifica se o título é relevante para transferência com bônus para Smiles"""
+    titulo_lower = titulo.lower()
+    
+    # Deve mencionar Smiles como destino
+    tem_smiles = any(p in titulo_lower for p in PROGRAMA_DESTINO)
+    
+    # Deve mencionar transferência ou bônus
+    tem_transferencia = any(p in titulo_lower for p in PALAVRAS_TRANSFERENCIA)
+    
+    # Deve mencionar pelo menos um programa de origem OU ter bônus/transferência + smiles
+    tem_origem = any(p in titulo_lower for p in PROGRAMAS_ORIGEM)
+    
+    return tem_smiles and tem_transferencia
+
+def identificar_origem(titulo):
+    """Identifica o programa de origem da transferência"""
+    titulo_lower = titulo.lower()
+    origens = []
+    mapa = {
+        "itaú": ["itaú", "itau", "iupp"],
+        "Livelo": ["livelo"],
+        "C6 Bank": ["c6 bank", "c6bank", "c6"],
+        "Bradesco": ["bradesco", "next"],
+        "Santander": ["santander", "esfera"],
+    }
+    for nome, variantes in mapa.items():
+        if any(v in titulo_lower for v in variantes):
+            origens.append(nome)
+    return " + ".join(origens) if origens else "Programa não identificado"
+
+def scrape_artigos(url, seletores=None):
+    """Função genérica de scraping"""
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        soup = BeautifulSoup(r.text, "html.parser")
+        
+        artigos = []
+        elementos = soup.find_all("article") or soup.find_all("div", class_=re.compile(r"post|card|article|item"))
+        
+        for el in elementos[:25]:
+            titulo_el = el.find(["h2", "h3", "h1"])
+            link_el = el.find("a", href=True)
+            if titulo_el:
+                titulo = titulo_el.get_text(strip=True)
+                link = link_el["href"] if link_el else url
+                if titulo:
+                    artigos.append({"titulo": titulo, "link": link})
+        return artigos
+    except Exception as e:
+        print(f"Erro ao acessar {url}: {e}")
+        return []
+
+# ============================================================
+# FONTES DE MONITORAMENTO
+# ============================================================
 
 def verificar_melhores_destinos():
-    """Monitora blog Melhores Destinos por promoções Smiles+Itaú"""
     promos = []
-    try:
-        urls = [
-            "https://www.melhoresdestinos.com.br/categoria/milhas/smiles",
-            "https://www.melhoresdestinos.com.br/categoria/milhas/transferencia-de-pontos",
-        ]
-        for url in urls:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-            soup = BeautifulSoup(r.text, "html.parser")
-            
-            artigos = soup.find_all("article") or soup.find_all("div", class_=re.compile(r"post|article|card"))
-            
-            for artigo in artigos[:20]:
-                titulo_el = artigo.find(["h2", "h3", "h1", "a"])
-                if not titulo_el:
-                    continue
-                titulo = titulo_el.get_text(strip=True)
-                link_el = artigo.find("a", href=True)
-                link = link_el["href"] if link_el else url
-                
-                # Filtra por palavras-chave relevantes
-                palavras = ["smiles", "itaú", "itau", "bônus", "bonus", "transferência", "transferencia", "promoção", "promocao"]
-                titulo_lower = titulo.lower()
-                
-                if any(p in titulo_lower for p in palavras):
-                    percentual = extrair_percentual(titulo)
-                    promos.append({
-                        "fonte": "Melhores Destinos",
-                        "titulo": titulo,
-                        "link": link,
-                        "percentual": percentual
-                    })
-        
-        print(f"[Melhores Destinos] {len(promos)} promoções encontradas")
-    except Exception as e:
-        print(f"Erro Melhores Destinos: {e}")
-    
+    urls = [
+        "https://www.melhoresdestinos.com.br/categoria/milhas/smiles",
+        "https://www.melhoresdestinos.com.br/categoria/milhas/transferencia-de-pontos",
+    ]
+    for url in urls:
+        for artigo in scrape_artigos(url):
+            if eh_relevante(artigo["titulo"]):
+                artigo["fonte"] = "Melhores Destinos"
+                artigo["percentual"] = extrair_percentual(artigo["titulo"])
+                promos.append(artigo)
+    print(f"[Melhores Destinos] {len(promos)} promoções relevantes")
     return promos
 
 def verificar_maxmilhas():
-    """Monitora blog MaxMilhas por promoções"""
     promos = []
-    try:
-        url = "https://blog.maxmilhas.com.br/milhas/smiles"
-        r = requests.get(url, headers=HEADERS, timeout=15)
-        soup = BeautifulSoup(r.text, "html.parser")
-        
-        artigos = soup.find_all(["article", "div"], class_=re.compile(r"post|card|article"))
-        
-        for artigo in artigos[:15]:
-            titulo_el = artigo.find(["h2", "h3", "h1"])
-            if not titulo_el:
-                continue
-            titulo = titulo_el.get_text(strip=True)
-            link_el = artigo.find("a", href=True)
-            link = link_el["href"] if link_el else url
-            
-            palavras = ["smiles", "itaú", "itau", "bônus", "bonus", "transferência", "transferencia"]
-            if any(p in titulo.lower() for p in palavras):
-                percentual = extrair_percentual(titulo)
-                promos.append({
-                    "fonte": "MaxMilhas Blog",
-                    "titulo": titulo,
-                    "link": link,
-                    "percentual": percentual
-                })
-        
-        print(f"[MaxMilhas] {len(promos)} promoções encontradas")
-    except Exception as e:
-        print(f"Erro MaxMilhas: {e}")
-    
+    url = "https://blog.maxmilhas.com.br/milhas/smiles"
+    for artigo in scrape_artigos(url):
+        if eh_relevante(artigo["titulo"]):
+            artigo["fonte"] = "MaxMilhas Blog"
+            artigo["percentual"] = extrair_percentual(artigo["titulo"])
+            promos.append(artigo)
+    print(f"[MaxMilhas] {len(promos)} promoções relevantes")
     return promos
 
 def verificar_passageiro_de_primeira():
-    """Monitora Passageiro de Primeira"""
     promos = []
-    try:
-        url = "https://passageirodeprimeira.com/category/milhas-aereas/smiles/"
-        r = requests.get(url, headers=HEADERS, timeout=15)
-        soup = BeautifulSoup(r.text, "html.parser")
-        
-        artigos = soup.find_all("article")
-        for artigo in artigos[:15]:
-            titulo_el = artigo.find(["h2", "h3"])
-            if not titulo_el:
-                continue
-            titulo = titulo_el.get_text(strip=True)
-            link_el = artigo.find("a", href=True)
-            link = link_el["href"] if link_el else url
-            
-            palavras = ["itaú", "itau", "bônus", "bonus", "transferência", "transferencia", "promoção"]
-            if any(p in titulo.lower() for p in palavras):
-                percentual = extrair_percentual(titulo)
-                promos.append({
-                    "fonte": "Passageiro de Primeira",
-                    "titulo": titulo,
-                    "link": link,
-                    "percentual": percentual
-                })
-        
-        print(f"[Passageiro de Primeira] {len(promos)} promoções encontradas")
-    except Exception as e:
-        print(f"Erro Passageiro de Primeira: {e}")
-    
+    urls = [
+        "https://passageirodeprimeira.com/category/milhas-aereas/smiles/",
+        "https://passageirodeprimeira.com/category/milhas-aereas/transferencia-de-pontos/",
+    ]
+    for url in urls:
+        for artigo in scrape_artigos(url):
+            if eh_relevante(artigo["titulo"]):
+                artigo["fonte"] = "Passageiro de Primeira"
+                artigo["percentual"] = extrair_percentual(artigo["titulo"])
+                promos.append(artigo)
+    print(f"[Passageiro de Primeira] {len(promos)} promoções relevantes")
     return promos
+
+def verificar_pontosmilhas():
+    promos = []
+    urls = [
+        "https://blog.pontosmilhas.com.br/smiles/",
+        "https://blog.pontosmilhas.com.br/transferencia/",
+    ]
+    for url in urls:
+        for artigo in scrape_artigos(url):
+            titulo_lower = artigo["titulo"].lower()
+            tem_bonus = any(p in titulo_lower for p in ["bônus", "bonus", "bonificação", "promoção", "transferência"])
+            tem_smiles = "smiles" in titulo_lower
+            if tem_smiles and tem_bonus:
+                artigo["fonte"] = "PontosMilhas"
+                artigo["percentual"] = extrair_percentual(artigo["titulo"])
+                promos.append(artigo)
+    print(f"[PontosMilhas] {len(promos)} promoções relevantes")
+    return promos
+
+def verificar_livelo_blog():
+    promos = []
+    urls = [
+        "https://www.livelo.com.br/blog/categoria/milhas",
+        "https://www.livelo.com.br/blog/categoria/transferencia",
+    ]
+    for url in urls:
+        for artigo in scrape_artigos(url):
+            titulo_lower = artigo["titulo"].lower()
+            tem_bonus = any(p in titulo_lower for p in ["bônus", "bonus", "smiles", "transferência", "promoção"])
+            if tem_bonus:
+                artigo["fonte"] = "Livelo Blog"
+                artigo["percentual"] = extrair_percentual(artigo["titulo"])
+                promos.append(artigo)
+    print(f"[Livelo Blog] {len(promos)} promoções relevantes")
+    return promos
+
+def verificar_smiles_site():
+    promos = []
+    urls = [
+        "https://www.smiles.com.br/bancos",
+        "https://www.smiles.com.br/acumule-milhas/transferencia-de-pontos",
+    ]
+    for url in urls:
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=15)
+            soup = BeautifulSoup(r.text, "html.parser")
+            
+            # Busca por textos de bônus na página
+            textos = soup.find_all(string=re.compile(r'\d+\s*%.*bônus|bônus.*\d+\s*%', re.IGNORECASE))
+            for texto in textos[:10]:
+                pct = extrair_percentual(texto)
+                if pct >= BONUS_MINIMO:
+                    promos.append({
+                        "fonte": "Smiles.com.br",
+                        "titulo": texto.strip()[:120],
+                        "link": url,
+                        "percentual": pct
+                    })
+        except Exception as e:
+            print(f"Erro Smiles: {e}")
+    print(f"[Smiles.com.br] {len(promos)} promoções relevantes")
+    return promos
+
+# ============================================================
+# ENGINE PRINCIPAL
+# ============================================================
 
 def verificar_promocoes():
     print(f"\n{'='*50}")
-    print(f"🔍 Verificando promoções em {datetime.now().strftime('%d/%m/%Y %H:%M')}")
+    print(f"🔍 Verificando em {datetime.now().strftime('%d/%m/%Y %H:%M')}")
     print(f"{'='*50}")
     
     estado = carregar_estado()
     novas_promos = []
     
-    # Coleta de todas as fontes
-    todas_promos = []
-    todas_promos.extend(verificar_melhores_destinos())
-    todas_promos.extend(verificar_maxmilhas())
-    todas_promos.extend(verificar_passageiro_de_primeira())
+    todas = []
+    todas.extend(verificar_melhores_destinos())
+    todas.extend(verificar_maxmilhas())
+    todas.extend(verificar_passageiro_de_primeira())
+    todas.extend(verificar_pontosmilhas())
+    todas.extend(verificar_livelo_blog())
+    todas.extend(verificar_smiles_site())
     
-    for promo in todas_promos:
-        chave = f"{promo['fonte']}_{promo['titulo'][:50]}"
+    for promo in todas:
+        chave = f"{promo['fonte']}_{promo['titulo'][:60]}"
+        bonus_ok = promo["percentual"] == 0 or promo["percentual"] >= BONUS_MINIMO
         
-        # Verifica se é nova e se atinge o bônus mínimo
-        ja_vista = chave in estado
-        bônus_ok = promo["percentual"] == 0 or promo["percentual"] >= BONUS_MINIMO
-        
-        if not ja_vista and bônus_ok:
+        if chave not in estado and bonus_ok:
             novas_promos.append(promo)
             estado[chave] = datetime.now().isoformat()
     
-    # Envia alertas
     if novas_promos:
-        print(f"🚨 {len(novas_promos)} novas promoções encontradas!")
-        
+        print(f"🚨 {len(novas_promos)} novas promoções!")
         for promo in novas_promos:
-            emoji = "🔥" if promo["percentual"] >= 100 else "✈️"
+            emoji = "🔥" if promo["percentual"] >= 100 else "⭐" if promo["percentual"] >= 50 else "✈️"
             bonus_txt = f" — <b>{promo['percentual']}% de bônus</b>" if promo["percentual"] > 0 else ""
+            origem = identificar_origem(promo["titulo"])
             
             mensagem = (
-                f"{emoji} <b>PROMOÇÃO DE MILHAS DETECTADA</b>{bonus_txt}\n\n"
+                f"{emoji} <b>PROMOÇÃO SMILES DETECTADA</b>{bonus_txt}\n\n"
+                f"🏦 <b>Origem:</b> {origem} → Smiles\n"
                 f"📰 <b>Fonte:</b> {promo['fonte']}\n"
                 f"📌 <b>Título:</b> {promo['titulo']}\n"
                 f"🔗 <b>Link:</b> {promo['link']}\n\n"
@@ -204,9 +274,6 @@ def verificar_promocoes():
             
             if enviar_telegram(mensagem):
                 print(f"✅ Alerta enviado: {promo['titulo'][:60]}")
-            else:
-                print(f"❌ Falha ao enviar alerta")
-            
             time.sleep(1)
         
         salvar_estado(estado)
@@ -215,42 +282,8 @@ def verificar_promocoes():
     
     return len(novas_promos)
 
-def teste_telegram():
-    """Testa se o Telegram está configurado corretamente"""
-    msg = (
-        "🤖 <b>Bot de Milhas ativo!</b>\n\n"
-        "✅ Configuração OK\n"
-        f"🔍 Monitorando promoções Smiles + Itaú\n"
-        f"⚡ Bônus mínimo configurado: {BONUS_MINIMO}%\n"
-        f"⏱ Verificando a cada {INTERVALO_HORAS}h\n\n"
-        "Aguardando promoções... ✈️"
-    )
-    return enviar_telegram(msg)
-
 if __name__ == "__main__":
-    print("🚀 Iniciando Bot de Monitoramento de Milhas")
+    print("🚀 Bot de Monitoramento de Milhas — Smiles")
     print(f"📊 Bônus mínimo: {BONUS_MINIMO}%")
-    print(f"⏱  Intervalo: a cada {INTERVALO_HORAS} horas")
-    
-    # Teste inicial do Telegram
-    if TELEGRAM_TOKEN == "SEU_TOKEN_AQUI":
-        print("\n⚠️  Configure seu TELEGRAM_TOKEN e TELEGRAM_CHAT_ID antes de rodar!")
-    else:
-        print("\n📱 Testando conexão com Telegram...")
-        if teste_telegram():
-            print("✅ Telegram OK!")
-        else:
-            print("❌ Erro no Telegram — verifique o token e chat_id")
-    
-    # Primeira verificação imediata
+    print(f"🏦 Programas: Itaú, Livelo, C6 Bank, Bradesco, Santander")
     verificar_promocoes()
-    
-    # Agenda verificações periódicas
-    schedule.every(INTERVALO_HORAS).hours.do(verificar_promocoes)
-    
-    print(f"\n⏰ Próxima verificação em {INTERVALO_HORAS} horas")
-    print("💡 Pressione Ctrl+C para parar\n")
-    
-    while True:
-        schedule.run_pending()
-        time.sleep(60)
